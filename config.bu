@@ -1,0 +1,377 @@
+variant: fcos
+version: 1.5.0
+
+# Para habilitar SSH, adicione aqui uma chave publica autorizada para o usuario core.
+# Exemplo:
+# passwd:
+#   users:
+#     - name: core
+#       ssh_authorized_keys:
+#         - ssh-ed25519 SUA_CHAVE_PUBLICA usuario@maquina
+
+storage:
+  directories:
+    - path: /opt/app
+      mode: 0755
+    - path: /opt/app/db
+      mode: 0755
+    - path: /opt/app/api
+      mode: 0755
+    - path: /opt/app/web
+      mode: 0755
+    - path: /opt/app/web/build
+      mode: 0755
+  files:
+    - path: /opt/app/Dockerfile
+      mode: 0644
+      contents:
+        inline: |
+          FROM ubuntu:24.04 AS db
+
+          ENV DEBIAN_FRONTEND=noninteractive
+
+          RUN apt-get update && apt-get install -y mysql-server && rm -rf /var/lib/apt/lists/*
+
+          COPY db/init.sh /init.sh
+          RUN chmod +x /init.sh && mkdir -p /var/run/mysqld /var/lib/mysql && chown -R mysql:mysql /var/run/mysqld /var/lib/mysql
+
+          EXPOSE 3306
+
+          CMD ["/init.sh"]
+
+          FROM ubuntu:24.04 AS api
+
+          ENV DEBIAN_FRONTEND=noninteractive
+
+          RUN apt-get update && apt-get install -y python3 python3-pip python3-venv && rm -rf /var/lib/apt/lists/*
+
+          WORKDIR /app
+
+          COPY api/requirements.txt .
+          RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir -r requirements.txt
+
+          COPY api/main.py .
+
+          EXPOSE 8000
+
+          CMD ["/venv/bin/uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+          FROM ubuntu:24.04 AS web
+
+          ENV DEBIAN_FRONTEND=noninteractive
+
+          RUN apt-get update && apt-get install -y nginx && rm -rf /var/lib/apt/lists/* && rm -f /etc/nginx/sites-enabled/default /etc/nginx/sites-available/default
+
+          COPY web/nginx.conf /etc/nginx/sites-enabled/default
+          COPY web/build/ /build/
+
+          EXPOSE 80
+
+          CMD ["nginx", "-g", "daemon off;"]
+    - path: /opt/app/db/init.sh
+      mode: 0755
+      contents:
+        inline: |
+          #!/bin/bash
+          set -e
+
+          mkdir -p /var/run/mysqld
+          chown -R mysql:mysql /var/run/mysqld /var/lib/mysql
+
+          if [ ! -d "/var/lib/mysql/mysql" ]; then
+              mysqld --initialize-insecure --user=mysql --datadir=/var/lib/mysql
+          fi
+
+          mysqld --user=mysql --datadir=/var/lib/mysql --bind-address=0.0.0.0 &
+          MYSQL_PID=$!
+
+          until mysqladmin ping -uroot --silent; do
+              sleep 2
+          done
+
+          mysql -uroot <<'SQL'
+          CREATE DATABASE IF NOT EXISTS tarefas;
+          CREATE USER IF NOT EXISTS 'admin'@'%' IDENTIFIED BY 'senha123';
+          ALTER USER 'admin'@'%' IDENTIFIED BY 'senha123';
+          GRANT ALL PRIVILEGES ON tarefas.* TO 'admin'@'%';
+          FLUSH PRIVILEGES;
+          USE tarefas;
+          CREATE TABLE IF NOT EXISTS tarefas (
+              id INT AUTO_INCREMENT PRIMARY KEY,
+              titulo VARCHAR(255)
+          );
+          INSERT INTO tarefas (titulo)
+          SELECT 'Tarefa inicial criada pelo MySQL'
+          WHERE NOT EXISTS (SELECT 1 FROM tarefas);
+          SQL
+
+          mysqladmin -uroot shutdown
+          wait "$MYSQL_PID" || true
+
+          exec mysqld --user=mysql --datadir=/var/lib/mysql --bind-address=0.0.0.0
+    - path: /opt/app/api/requirements.txt
+      mode: 0644
+      contents:
+        inline: |
+          fastapi
+          uvicorn
+          pymysql
+    - path: /opt/app/api/main.py
+      mode: 0644
+      contents:
+        inline: |
+          from fastapi import FastAPI
+          from pydantic import BaseModel
+          import pymysql
+          import time
+
+          app = FastAPI()
+
+
+          class Tarefa(BaseModel):
+              titulo: str
+
+
+          def conectar():
+              for tentativa in range(30):
+                  try:
+                      return pymysql.connect(
+                          host="db",
+                          user="admin",
+                          password="senha123",
+                          database="tarefas",
+                          cursorclass=pymysql.cursors.DictCursor
+                      )
+                  except Exception:
+                      time.sleep(2)
+
+              raise Exception("Erro ao conectar no MySQL")
+
+
+          @app.get("/api/tarefas")
+          def listar_tarefas():
+              conexao = conectar()
+
+              with conexao:
+                  with conexao.cursor() as cursor:
+                      cursor.execute("SELECT id, titulo FROM tarefas ORDER BY id")
+                      return cursor.fetchall()
+
+
+          @app.post("/api/tarefas")
+          def adicionar_tarefa(tarefa: Tarefa):
+              conexao = conectar()
+
+              with conexao:
+                  with conexao.cursor() as cursor:
+                      cursor.execute("INSERT INTO tarefas (titulo) VALUES (%s)", (tarefa.titulo,))
+                      conexao.commit()
+                      novo_id = cursor.lastrowid
+
+              return {"id": novo_id, "titulo": tarefa.titulo}
+    - path: /opt/app/web/nginx.conf
+      mode: 0644
+      contents:
+        inline: |
+          server {
+              listen 80;
+              server_name localhost;
+
+              root /build;
+              index index.html;
+
+              location / {
+                  try_files $uri $uri/ /index.html;
+              }
+
+              location /api/ {
+                  proxy_pass http://api:8000;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              }
+          }
+    - path: /opt/app/web/build/index.html
+      mode: 0644
+      contents:
+        inline: |
+          <!DOCTYPE html>
+          <html lang="pt-BR">
+          <head>
+              <meta charset="UTF-8">
+              <title>Atividade 05</title>
+              <link rel="stylesheet" href="style.css">
+          </head>
+          <body>
+              <h1>Lista de Tarefas</h1>
+
+              <div>
+                  <input id="novaTarefa" type="text" placeholder="Digite uma tarefa">
+                  <button onclick="adicionarTarefa()">Adicionar</button>
+              </div>
+
+              <h2>Tarefas salvas no banco:</h2>
+              <ul id="lista"></ul>
+
+              <script src="app.js"></script>
+          </body>
+          </html>
+    - path: /opt/app/web/build/app.js
+      mode: 0644
+      contents:
+        inline: |
+          function carregarTarefas() {
+              fetch("/api/tarefas")
+                  .then(resposta => resposta.json())
+                  .then(tarefas => {
+                      const lista = document.getElementById("lista");
+                      lista.innerHTML = "";
+
+                      tarefas.forEach(tarefa => {
+                          const item = document.createElement("li");
+                          item.textContent = tarefa.id + " - " + tarefa.titulo;
+                          lista.appendChild(item);
+                      });
+                  })
+                  .catch(() => {
+                      alert("Erro ao buscar tarefas no backend");
+                  });
+          }
+
+          function adicionarTarefa() {
+              const campo = document.getElementById("novaTarefa");
+              const titulo = campo.value;
+
+              if (titulo === "") {
+                  alert("Digite uma tarefa");
+                  return;
+              }
+
+              fetch("/api/tarefas", {
+                  method: "POST",
+                  headers: {
+                      "Content-Type": "application/json"
+                  },
+                  body: JSON.stringify({ titulo: titulo })
+              })
+              .then(() => {
+                  campo.value = "";
+                  carregarTarefas();
+              })
+              .catch(() => {
+                  alert("Erro ao adicionar tarefa");
+              });
+          }
+
+          carregarTarefas();
+    - path: /opt/app/web/build/style.css
+      mode: 0644
+      contents:
+        inline: |
+          body {
+              font-family: Arial, sans-serif;
+              margin: 40px;
+              background: #f2f2f2;
+          }
+
+          h1 {
+              color: #333;
+          }
+
+          input {
+              padding: 8px;
+              width: 250px;
+          }
+
+          button {
+              padding: 8px;
+              cursor: pointer;
+          }
+
+          li {
+              background: white;
+              margin: 8px 0;
+              padding: 10px;
+              border-radius: 5px;
+          }
+
+systemd:
+  units:
+    - name: podman-network.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Rede Podman cattle-net
+        After=network-online.target
+        Wants=network-online.target
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+        ExecStart=-/usr/bin/podman network create cattle-net
+
+        [Install]
+        WantedBy=multi-user.target
+    - name: db-cattle.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Container MySQL Cattle
+        Requires=podman-network.service
+        After=podman-network.service network-online.target
+
+        [Service]
+        Type=simple
+        TimeoutStartSec=900
+        ExecStartPre=/usr/bin/podman build --target db -t cattle-db /opt/app
+        ExecStartPre=-/usr/bin/podman rm -f db
+        ExecStartPre=/usr/bin/podman volume create cattle-mysql-data
+        ExecStart=/usr/bin/podman run --name db --network cattle-net -v cattle-mysql-data:/var/lib/mysql cattle-db
+        ExecStop=/usr/bin/podman stop db
+        Restart=always
+        RestartSec=10
+
+        [Install]
+        WantedBy=multi-user.target
+    - name: api-cattle.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Container FastAPI Cattle
+        Requires=db-cattle.service
+        After=db-cattle.service
+
+        [Service]
+        Type=simple
+        TimeoutStartSec=900
+        ExecStartPre=/bin/sleep 30
+        ExecStartPre=/usr/bin/podman build --target api -t cattle-api /opt/app
+        ExecStartPre=-/usr/bin/podman rm -f api
+        ExecStart=/usr/bin/podman run --name api --network cattle-net cattle-api
+        ExecStop=/usr/bin/podman stop api
+        Restart=always
+        RestartSec=10
+
+        [Install]
+        WantedBy=multi-user.target
+    - name: web-cattle.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Container Nginx Cattle
+        Requires=api-cattle.service
+        After=api-cattle.service
+
+        [Service]
+        Type=simple
+        TimeoutStartSec=900
+        ExecStartPre=/usr/bin/podman build --target web -t cattle-web /opt/app
+        ExecStartPre=-/usr/bin/podman rm -f web
+        ExecStart=/usr/bin/podman run --name web --network cattle-net -p 80:80 cattle-web
+        ExecStop=/usr/bin/podman stop web
+        Restart=always
+        RestartSec=10
+
+        [Install]
+        WantedBy=multi-user.target

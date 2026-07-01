@@ -1,0 +1,13 @@
+# Arquivos gerados pelo Butane/Ignition
+*.ign
+
+# Arquivos temporarios e caches
+*.log
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+
+# Ambiente local
+.env
+.DS_Store
